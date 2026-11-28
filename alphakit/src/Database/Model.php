@@ -30,6 +30,19 @@ abstract class Model implements \JsonSerializable
     /** 是否维护 created_at / updated_at */
     protected bool $timestamps = true;
 
+    /**
+     * 是否软删除:声明 true 时要求表存在 nullable 的 deleted_at 列
+     * 开启后所有默认查询自动排除已删除记录(withTrashed/onlyTrashed 可绕过)
+     */
+    protected bool $softDeletes = false;
+
+    /**
+     * 关联预载入定义(配合 with() 消除 N+1):
+     *   ['comments' => ['hasMany', Comment::class], 'author' => ['belongsTo', User::class, 'user_id']]
+     * hasMany 外键默认为 本模型蛇形名_id;belongsTo 外键默认为 关联模型蛇形名_id,可用第三元素覆盖
+     */
+    protected array $eager = [];
+
     /** @var array<string, mixed> 属性 */
     protected array $attributes = [];
 
@@ -52,6 +65,12 @@ abstract class Model implements \JsonSerializable
     public static function query(): QueryBuilder
     {
         return static::newQueryBuilder()->from((new static())->getTable());
+    }
+
+    /** 关联预载入查询(与 where/orderBy 链式组合,消除 N+1) */
+    public static function with(string ...$relations): QueryBuilder
+    {
+        return static::query()->with(...$relations);
     }
 
     /** 按主键查询 */
@@ -168,12 +187,72 @@ abstract class Model implements \JsonSerializable
         return true;
     }
 
-    /** 删除 */
+    /** 删除:软删除模型写入 deleted_at,否则物理删除 */
     public function delete(): bool
     {
         if (!$this->exists) {
             return false;
         }
+        if ($this->softDeletes) {
+            return $this->performSoftDelete();
+        }
+        return $this->performHardDelete();
+    }
+
+    /** 物理删除(软删除模型的强删) */
+    public function forceDelete(): bool
+    {
+        return $this->performHardDelete();
+    }
+
+    /** 是否已软删除 */
+    public function trashed(): bool
+    {
+        return $this->softDeletes && ($this->attributes['deleted_at'] ?? null) !== null;
+    }
+
+    /** 恢复软删除记录 */
+    public function restore(): bool
+    {
+        if (!$this->softDeletes || !$this->trashed()) {
+            return false;
+        }
+        $this->attributes['deleted_at'] = null;
+        if ($this->timestamps) {
+            $this->attributes['updated_at'] = date('Y-m-d H:i:s');
+        }
+        $connection = static::connection();
+        $pk = $this->primaryKey;
+        $connection->update(
+            $this->getTable(),
+            array_intersect_key($this->attributes, array_flip(['deleted_at', 'updated_at'])),
+            $connection->wrap($pk) . ' = ?',
+            [$this->attributes[$pk]]
+        );
+        $this->original['deleted_at'] = null;
+        return true;
+    }
+
+    protected function performSoftDelete(): bool
+    {
+        $this->attributes['deleted_at'] = date('Y-m-d H:i:s');
+        if ($this->timestamps) {
+            $this->attributes['updated_at'] = $this->attributes['deleted_at'];
+        }
+        $connection = static::connection();
+        $pk = $this->primaryKey;
+        $connection->update(
+            $this->getTable(),
+            array_intersect_key($this->attributes, array_flip(['deleted_at', 'updated_at'])),
+            $connection->wrap($pk) . ' = ?',
+            [$this->attributes[$pk]]
+        );
+        $this->original = array_merge($this->original, array_intersect_key($this->attributes, array_flip(['deleted_at', 'updated_at'])));
+        return true;
+    }
+
+    protected function performHardDelete(): bool
+    {
         $connection = static::connection();
         $connection->delete($this->getTable(), $connection->wrap($this->primaryKey) . ' = ?', [$this->attributes[$this->primaryKey]]);
         $this->exists = false;
@@ -222,6 +301,87 @@ abstract class Model implements \JsonSerializable
             $this->relations[$name] = $this->$name();
         }
         return $this->relations[$name];
+    }
+
+    /** 直接注入已加载关联(toArray 输出) */
+    public function setRelation(string $name, $value): static
+    {
+        $this->relations[$name] = $value;
+        return $this;
+    }
+
+    /**
+     * 为一批模型批量预载入关联(单条 IN 查询,消除 N+1)
+     * 定义见 $eager;未定义的关联名抛出异常并提示
+     */
+    public static function eagerLoadRelations(array $models, array $relations): void
+    {
+        if ($models === [] || $relations === []) {
+            return;
+        }
+        $self = new static();
+        $pk = $self->primaryKey;
+
+        foreach ($relations as $name) {
+            $def = $self->eager[$name] ?? null;
+            if ($def === null) {
+                throw new \RuntimeException(sprintf(
+                    '关联 [%s] 未在 %s::$eager 中声明,无法预载入(示例:["%s" => ["hasMany", 关联类::class]])',
+                    $name,
+                    static::class,
+                    $name
+                ));
+            }
+            [$type, $related] = $def;
+            $fk = $def[2] ?? null;
+
+            if ($type === 'hasMany') {
+                $foreignKey = $fk ?: $self->snakyClassName() . '_id';
+                $ids = array_values(array_unique(array_filter(array_map(
+                    static fn ($m) => $m->getAttribute($pk),
+                    $models
+                ))));
+                if ($ids === []) {
+                    continue;
+                }
+                /** @var QueryBuilder $q */
+                $q = $related::query()->whereIn($foreignKey, $ids);
+                if ($self->softDeletes && (new $related())->softDeletes) {
+                    $q->whereNull('deleted_at');
+                }
+                $grouped = [];
+                foreach ($q->get() as $relatedModel) {
+                    $grouped[(string)$relatedModel->getAttribute($foreignKey)][] = $relatedModel;
+                }
+                foreach ($models as $m) {
+                    $m->setRelation($name, $grouped[(string)$m->getAttribute($pk)] ?? []);
+                }
+            } else {
+                // belongsTo
+                $relatedInstance = new $related();
+                $ownerKey = $relatedInstance->primaryKey;
+                $ownForeignKey = $fk ?: $relatedInstance->snakyClassName() . '_id';
+                $keys = array_values(array_unique(array_filter(array_map(
+                    static fn ($m) => $m->getAttribute($ownForeignKey),
+                    $models
+                ))));
+                if ($keys === []) {
+                    continue;
+                }
+                /** @var QueryBuilder $q */
+                $q = $related::query()->whereIn($ownerKey, $keys);
+                if ((new $related())->softDeletes) {
+                    $q->whereNull('deleted_at');
+                }
+                $indexed = [];
+                foreach ($q->get() as $relatedModel) {
+                    $indexed[(string)$relatedModel->getAttribute($ownerKey)] = $relatedModel;
+                }
+                foreach ($models as $m) {
+                    $m->setRelation($name, $indexed[(string)$m->getAttribute($ownForeignKey)] ?? null);
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------- 输出
@@ -319,7 +479,25 @@ abstract class Model implements \JsonSerializable
 
     protected static function newQueryBuilder(): QueryBuilder
     {
-        return app(QueryBuilder::class)->useModel(new static());
+        $model = new static();
+        $builder = app(QueryBuilder::class)->useModel($model);
+        // 软删除默认作用域
+        if ($model->softDeletes) {
+            $builder->whereNull('deleted_at');
+        }
+        return $builder;
+    }
+
+    /** 包含已软删除记录(绕过默认作用域) */
+    public static function withTrashed(): QueryBuilder
+    {
+        return app(QueryBuilder::class)->useModel(new static())->from((new static())->getTable());
+    }
+
+    /** 仅已软删除记录 */
+    public static function onlyTrashed(): QueryBuilder
+    {
+        return static::withTrashed()->whereNotNull('deleted_at');
     }
 
     /** 魔术访问:属性(应用 casts,与 toArray 一致),其次关联方法 */

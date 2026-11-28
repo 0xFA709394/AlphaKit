@@ -20,6 +20,11 @@ final class User extends Model
         'is_active' => 'bool',
     ];
 
+    /** 关联预载入定义 */
+    protected array $eager = [
+        'tasks' => ['hasMany', Task::class],
+    ];
+
     /** 用户的任务(一对多) */
     public function tasks(): array
     {

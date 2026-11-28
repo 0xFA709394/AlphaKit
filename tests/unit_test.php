@@ -459,6 +459,133 @@ t('body 覆盖同名 query', $rq->input('a') === 'body');
 t('query 独有键保留', $rq->input('b') === 'q2');
 t('only 按键提取', $rq->only(['a']) === ['a' => 'body']);
 
+echo "── 15. 新框架功能:软删除/预载入/Str/签名URL/互斥锁/extend/retry ──\n";
+// 软删除:独立表 + 临时模型类
+AlphaKit\Database\Schema\Schema::dropIfExists('unit_soft');
+AlphaKit\Database\Schema\Schema::create('unit_soft', function (AlphaKit\Database\Schema\Blueprint $t) {
+    $t->id();
+    $t->string('name');
+    $t->softDeletes();
+    $t->timestamps();
+});
+eval('namespace UnitR10; class SoftPost extends \AlphaKit\Database\Model {
+    protected string $table = "unit_soft";
+    protected bool $softDeletes = true;
+}');
+$r10 = fn ($id) => \UnitR10\SoftPost::find($id);
+$sp = \UnitR10\SoftPost::create(['name' => 'soft-a']);
+t('软删除:创建后默认可查', $r10($sp->id) !== null);
+$sp->delete();
+t('软删除:delete 后默认查询排除', $r10($sp->id) === null);
+t('软删除:withTrashed 可查', \UnitR10\SoftPost::withTrashed()->where('id', '=', $sp->id)->first() !== null);
+t('软删除:onlyTrashed 含该行', \UnitR10\SoftPost::onlyTrashed()->where('id', '=', $sp->id)->count() === 1);
+$found = \UnitR10\SoftPost::withTrashed()->where('id', '=', $sp->id)->first();
+t('软删除:trashed() 标记', $found !== null && $found->trashed());
+$found->restore();
+t('软删除:restore 后默认可查', $r10($sp->id) !== null && !$r10($sp->id)->trashed());
+$found->forceDelete();
+t('软删除:forceDelete 物理删除', \UnitR10\SoftPost::withTrashed()->where('id', '=', $sp->id)->count() === 0);
+AlphaKit\Database\Schema\Schema::drop('unit_soft');
+
+// 关联预载入
+$withTasks = App\Models\User::with('tasks')->where('id', '=', 1)->first();
+t('预载入 hasMany(tasks)', $withTasks !== null && $withTasks->tasks !== null && count($withTasks->tasks) >= 1);
+$withUser = App\Models\Task::with('user')->where('id', '=', 1)->first();
+t('预载入 belongsTo(user)', $withUser !== null && $withUser->user instanceof App\Models\User);
+t('预载入未知关联抛异常', throws(fn () => App\Models\User::with('nope')->get(), '未在'));
+t('预载入未破坏未绑定查询', App\Models\Task::query()->with('user')->count() >= 1);
+
+// Str 工具类
+use AlphaKit\Support\Str;
+t('Str::random 长度与字符集', strlen(Str::random(24)) === 24 && preg_match('/^[A-Za-z0-9]{24}$/', Str::random(24)) === 1);
+t('Str::uuid 格式', preg_match('/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/', Str::uuid()) === 1);
+t('Str::slug', Str::slug('Hello World PHP-8!') === 'hello-world-php-8');
+t('Str::slug 兜底', str_starts_with(Str::slug('纯中文标题'), 'slug-'));
+t('Str::snake/camel/studly', Str::snake('CamelCaseWord') === 'camel_case_word'
+    && Str::camel('snake_case_str') === 'snakeCaseStr'
+    && Str::studly('make-test') === 'MakeTest');
+t('Str::limit/startsWith/endsWith', Str::limit('一二三四五六', 3) === '一二三…'
+    && Str::startsWith('/api/x', '/api') && Str::endsWith('a.txt', '.txt'));
+
+// 签名 URL
+$signed = AlphaKit\Core\UrlSigner::sign('/exports/report.md', 300);
+t('签名 URL 含 expires+signature', str_contains($signed, 'expires=') && str_contains($signed, 'signature='));
+$qp = [];
+parse_str((string)parse_url($signed, PHP_URL_QUERY), $qp);
+t('签名 URL 校验通过', AlphaKit\Core\UrlSigner::validateQuery('/exports/report.md', $qp));
+t('签名 URL 篡改拒绝', !AlphaKit\Core\UrlSigner::validateQuery('/exports/other.md', $qp));
+t('签名 URL 过期拒绝', !AlphaKit\Core\UrlSigner::validate('/x', (string)(time() - 10), $qp['signature'] ?? ''));
+
+// 调度互斥锁
+$ranFlag = false;
+$lockTask = new AlphaKit\Schedule\Task('closure', function () use (&$ranFlag) {
+    $ranFlag = true;
+});
+$lockTask->withoutOverlapping(5)->name('unit-overlap');
+$acquire = new ReflectionMethod(AlphaKit\Schedule\Task::class, 'acquireLock');
+t('互斥锁:手动抢占成功', $acquire->invoke($lockTask) === true);
+$lockTask->execute();
+t('互斥锁:未释放时跳过执行', $ranFlag === false);
+$release = new ReflectionMethod(AlphaKit\Schedule\Task::class, 'releaseLock');
+$release->invoke($lockTask);
+$lockTask->execute();
+t('互斥锁:释放后正常执行', $ranFlag === true);
+
+// 验证器自定义规则
+AlphaKit\Validation\Validator::extend('even', static fn ($v) => ((int)$v) % 2 === 0, ':attribute 必须是偶数');
+$evenOk = new Validator(['n' => 8], ['n' => 'even']);
+$evenBad = new Validator(['n' => 7], ['n' => 'even']);
+t('自定义规则通过', $evenOk->passes());
+t('自定义规则拦截+消息', $evenBad->fails() && $evenBad->errors()['n'][0] === 'n 必须是偶数');
+
+// queue:retry 循环
+$conn10 = app(Connection::class);
+$conn10->execute('DELETE FROM jobs WHERE queue = ?', ['retry-u']);
+$conn10->execute('DELETE FROM failed_jobs');
+eval('namespace UnitR10; final class AlwaysFail10 { public int $tries = 1; public function handle(): void { throw new RuntimeException("retry-me"); } }');
+$w10 = new AlphaKit\Queue\Worker(app(AlphaKit\Queue\QueueManager::class), logger('retry-u'));
+app(AlphaKit\Queue\QueueManager::class)->push(new \UnitR10\AlwaysFail10(), 'retry-u');
+$w10->run('retry-u', daemon: false);
+$failedBefore = (int)$conn10->scalar('SELECT COUNT(*) FROM failed_jobs');
+$defaultBefore = (int)$conn10->scalar("SELECT COUNT(*) FROM jobs WHERE queue = 'default'");
+ob_start();
+$retryCode = (new AlphaKit\Console\ConsoleApplication())->run(['ak', 'queue:retry', '--all']);
+ob_end_clean();
+$failedAfter = (int)$conn10->scalar('SELECT COUNT(*) FROM failed_jobs');
+$defaultAfter = (int)$conn10->scalar("SELECT COUNT(*) FROM jobs WHERE queue = 'default'");
+t('queue:retry 全部重试(失败表清空、任务回队)', $retryCode === 0 && $failedBefore === 1 && $failedAfter === 0 && $defaultAfter === $defaultBefore + 1);
+$conn10->execute("DELETE FROM jobs WHERE queue = 'default' AND payload LIKE '%AlwaysFail10%'");
+(new AlphaKit\Queue\Worker(app(AlphaKit\Queue\QueueManager::class), logger('retry-u')))->run('retry-u', daemon: false);
+$conn10->execute('DELETE FROM failed_jobs');
+
+// Testing\TestCase 进程内请求
+$feature = new class extends AlphaKit\Testing\TestCase {
+    public function probe(): array
+    {
+        $health = $this->get('/api/health');
+        $bad = $this->post('/api/auth/login', ['email' => 'bad']);
+        return [$health->status(), str_contains($health->body(), '"status":"up"'), $bad->status()];
+    }
+};
+[$code10, $frag10, $code422] = $feature->probe();
+t('TestCase get 200+JSON片段', $code10 === 200 && $frag10 === true);
+t('TestCase post 422', $code422 === 422);
+
+// 认证无状态回归:同进程内已登录身份不得泄漏给无令牌请求(长驻进程安全)
+$authLeak = new class extends AlphaKit\Testing\TestCase {
+    public function probe(): array
+    {
+        $login = $this->post('/api/auth/login', ['email' => 'demo@alphakit.dev', 'password' => 'demo1234']);
+        $token = (string)(json_decode($login->body(), true)['data']['token'] ?? '');
+        $me = $this->get('/api/me', ['Authorization' => 'Bearer ' . $token]);
+        $anon = $this->get('/api/me');
+        return [$login->status(), $me->status(), $anon->status()];
+    }
+};
+[$l10, $me10, $anon10] = $authLeak->probe();
+t('登录后 me 200', $l10 === 200 && $me10 === 200);
+t('认证无状态:无令牌 me 401(不泄漏)', $anon10 === 401);
+
 echo "── 14. 第九轮审查回归(剩余分支全覆盖) ──\n";
 // Router::any 7 谓词全注册
 $r9 = new Router();

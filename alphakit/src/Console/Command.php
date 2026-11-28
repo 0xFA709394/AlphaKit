@@ -178,11 +178,11 @@ abstract class Command
                     $required = false;
                 } else {
                     $type = 'argument';
+                    // 先剥离参数说明(如 "id? : 失败任务 ID" → "id?"),再判断可选标记
+                    $token = trim(explode(' ', trim($token))[0]);
                     $required = !str_ends_with($token, '?');
                     $token = rtrim($token, '?');
                 }
-                // 去掉参数说明部分
-                $token = trim(explode(' ', $token)[0]);
                 $tokens[$token] = ['type' => $type, 'required' => $required, 'has_value' => $hasValue];
             }
         }

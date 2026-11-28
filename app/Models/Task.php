@@ -18,6 +18,11 @@ final class Task extends Model
         'tags' => 'json',
     ];
 
+    /** 关联预载入定义 */
+    protected array $eager = [
+        'user' => ['belongsTo', User::class],
+    ];
+
     /** 归属用户(多对一) */
     public function user(): ?User
     {

@@ -95,10 +95,17 @@ class Migrator
             if ($file === null) {
                 continue;
             }
-            $migration = $this->resolve($file, $name);
-            $this->runOnOwnedConnection(fn () => $migration->down());
+            // down() 失败不阻断整批展开:仍删除记账行,保证状态可收敛
+            try {
+                $migration = $this->resolve($file, $name);
+                $this->runOnOwnedConnection(function () use ($migration) {
+                    $migration->down();
+                });
+                $rolled[] = $name;
+            } catch (\Throwable $e) {
+                logger('migrate')->error('迁移回滚失败(继续): ' . $name, ['error' => $e->getMessage()]);
+            }
             $this->connection->delete('migrations', $this->connection->wrap('migration') . ' = ?', [$name]);
-            $rolled[] = $name;
         }
         return $rolled;
     }

@@ -28,5 +28,12 @@ final class AppServiceProvider extends ServiceProvider
             [WriteAuditLog::class, 'handle'],
             [QueueSitemapGeneration::class, 'handle'],
         ]);
+
+        // 自定义验证规则注册(Validator::extend)
+        \AlphaKit\Validation\Validator::extend(
+            'even',
+            static fn ($value) => ((int)$value) % 2 === 0,
+            ':attribute 必须是偶数'
+        );
     }
 }

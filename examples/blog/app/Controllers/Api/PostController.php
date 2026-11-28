@@ -23,14 +23,14 @@ final class PostController extends Controller
         // 构造注入:ServiceProvider 绑定的接口实现
     }
 
-    /** GET /api/posts?page=&per_page=&keyword= */
+    /** GET /api/posts?page=&per_page=&keyword= —— with('author') 预载入 */
     public function index(Request $request): Response
     {
         $userId = (int)$request->user['id'];
         $page = max(1, (int)$request->input('page', 1));
         $perPage = min(50, max(1, (int)$request->input('per_page', 10)));
 
-        $query = Post::query()->where('user_id', '=', $userId);
+        $query = Post::with('author')->where('user_id', '=', $userId);
         if (($kw = $request->input('keyword')) !== null && $kw !== '') {
             $query->whereLike('title', '%' . $kw . '%');
         }
@@ -87,13 +87,41 @@ final class PostController extends Controller
         return $this->ok($post, '更新成功');
     }
 
-    /** DELETE /api/posts/{id:\d+} */
+    /** DELETE /api/posts/{id:\d+} —— 软删除(可恢复) */
     public function destroy(Request $request): Response
     {
         $post = $this->findOwned($request);
         Comment::query()->where('post_id', '=', $post->id)->delete();
         $post->delete();
-        return $this->ok(['id' => $post->id], '删除成功');
+        return $this->ok(['id' => $post->id, 'trashed' => true], '已移入回收站');
+    }
+
+    /** GET /api/posts/trashed —— 回收站(onlyTrashed) */
+    public function trashed(Request $request): Response
+    {
+        return $this->ok(Post::onlyTrashed()->where('user_id', '=', (int)$request->user['id'])->get());
+    }
+
+    /** POST /api/posts/{id:\d+}/restore —— 恢复软删除 */
+    public function restore(Request $request): Response
+    {
+        $post = Post::onlyTrashed()->where('id', '=', (int)$request->params['id'])->first();
+        if ($post === null || (int)$post->user_id !== (int)$request->user['id']) {
+            abort(404, '回收站中不存在该文章');
+        }
+        $post->restore();
+        return $this->ok($post, '已恢复');
+    }
+
+    /** POST /api/posts/{id:\d+}/force-delete —— 物理删除 */
+    public function forceDelete(Request $request): Response
+    {
+        $post = Post::onlyTrashed()->where('id', '=', (int)$request->params['id'])->first();
+        if ($post === null || (int)$post->user_id !== (int)$request->user['id']) {
+            abort(404, '回收站中不存在该文章');
+        }
+        $post->forceDelete();
+        return $this->ok(['id' => $post->id], '已彻底删除');
     }
 
     /** GET /api/posts/hot —— 缓存 getOrSet 模式 */
@@ -135,10 +163,24 @@ final class PostController extends Controller
         return $this->ok($comment, '评论已提交,通知已入队')->withStatus(201);
     }
 
-    /** GET /api/posts/{id:\d+}/export —— 文件下载演示 */
-    public function export(Request $request): Response
+    /** GET /api/posts/{id:\d+}/signed-export —— 签名下载链接(限时防篡改) */
+    public function signedExport(Request $request): Response
     {
         $post = $this->findOwned($request);
+        return $this->ok([
+            'url' => \AlphaKit\Core\UrlSigner::sign("/api/posts/{$post->id}/export-file", 600),
+            'ttl' => 600,
+        ]);
+    }
+
+    /** GET /api/posts/{id:\d+}/export-file —— 签名校验后的文件下载(签名即授权,免登录) */
+    public function export(Request $request): Response
+    {
+        $post = Post::findOrFail((int)$request->params['id']);
+        // UrlSigner 校验:路径一致 + 未过期 + 签名匹配(由签发者鉴权,此处仅验签)
+        if (!\AlphaKit\Core\UrlSigner::validateQuery("/api/posts/{$post->id}/export-file", $request->query)) {
+            abort(403, '链接签名无效或已过期');
+        }
         $dir = storage_path('app/exports');
         if (!is_dir($dir)) {
             mkdir($dir, 0755, true);

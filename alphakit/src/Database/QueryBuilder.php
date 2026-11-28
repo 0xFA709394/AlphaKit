@@ -33,6 +33,9 @@ class QueryBuilder
     /** @var Model|null 绑定模型(get/first/paginate 结果自动 hydrate) */
     protected ?Model $model = null;
 
+    /** @var array<int, string> 待预载入关联 */
+    protected array $eagerRelations = [];
+
     public function __construct(protected Connection $connection)
     {
     }
@@ -119,6 +122,20 @@ class QueryBuilder
         return $this;
     }
 
+    /** WHERE column IS NOT NULL */
+    public function whereNotNull(string $column): self
+    {
+        $this->wheres[] = ['type' => 'null', 'column' => $column, 'operator' => 'IS NOT NULL', 'value' => null, 'boolean' => 'AND'];
+        return $this;
+    }
+
+    /** 关联预载入声明(配合 Model::$eager,get 时批量加载) */
+    public function with(string ...$relations): self
+    {
+        $this->eagerRelations = array_merge($this->eagerRelations, $relations);
+        return $this;
+    }
+
     /** 嵌套 OR 条件组 */
     public function whereGroup(callable $callback): self
     {
@@ -174,14 +191,21 @@ class QueryBuilder
 
     // ------------------------------------------------------------------ 读
 
-    /** 查询多行(绑定模型时返回模型实例) */
+    /** 查询多行(绑定模型时返回模型实例并预载入关联) */
     public function get(): array
     {
         [$sql, $bindings] = $this->toSql();
         $rows = $this->connection->select($sql, $bindings);
-        return $this->model !== null
-            ? array_map(fn (array $row) => $this->model::hydrate($row), $rows)
-            : $rows;
+        if ($this->model === null) {
+            return $rows;
+        }
+        $models = array_map(fn (array $row) => $this->model::hydrate($row), $rows);
+        if ($this->eagerRelations !== []) {
+            /** @var Model $boundModel */
+            $boundModel = $this->model;
+            $boundModel::eagerLoadRelations($models, $this->eagerRelations);
+        }
+        return $models;
     }
 
     /** 第一行(绑定模型时返回模型实例,否则原始数组) */

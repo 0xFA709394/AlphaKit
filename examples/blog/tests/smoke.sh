@@ -21,7 +21,7 @@ check() { # check <描述> <命令> <期望子串>
 }
 
 echo "── 0. CLI ──"
-check "迁移状态"        "php bin/console migrate:status"           "Yes"
+check "迁移(增量补齐)"  "php bin/console migrate"                  "迁移"
 check "种子幂等"        "php bin/console db:seed"                  "数据填充完成"
 check "自定义命令"      "php bin/console blog:stats"               "浏览 Top"
 check "调度清单"        "php bin/console schedule:list"            "预热热门文章缓存"
@@ -84,13 +84,30 @@ echo "── 9. HttpClient 中继(GET + POST asJson) ──"
 check "relay GET 调上游"  "curl -s -X POST $BASE/api/relay/health -H 'Authorization: Bearer $TOKEN'" '"via":"HttpClient"'
 check "relay POST asJson" "curl -s -X POST $BASE/api/demo/relay-post -H 'Authorization: Bearer $TOKEN'" '"via":"HttpClient asJson POST"'
 
+echo "── 9b. 软删除/预载入/签名下载/自定义规则(新框架功能) ──"
+# 签名签发需文章归属者:用种子作者令牌(文章 1 归属 author@blog.dev)
+ATOKEN=$(curl -s -X POST $BASE/api/auth/login -H 'Content-Type: application/json' -d '{"email":"author@blog.dev","password":"blog1234"}' | php -r 'echo json_decode(stream_get_contents(STDIN),true)["data"]["token"];')
+check "预载入 author"     "curl -s '$BASE/api/posts?per_page=1' -H 'Authorization: Bearer $TOKEN'" '"author"'
+check "软删除:移入回收站"  "curl -s -X DELETE $BASE/api/posts/$POST_ID -H 'Authorization: Bearer $TOKEN'" '已移入回收站'
+check "回收站列表含该文"   "curl -s $BASE/api/posts/trashed -H 'Authorization: Bearer $TOKEN'" '冒烟测试文章'
+check "默认查询排除已删"   "curl -s -o /dev/null -w '%{http_code}' $BASE/api/posts/$POST_ID -H 'Authorization: Bearer $TOKEN'" '404'
+check "恢复软删除"        "curl -s -X POST $BASE/api/posts/$POST_ID/restore -H 'Authorization: Bearer $TOKEN'" '已恢复'
+check "恢复后详情 200"    "curl -s $BASE/api/posts/$POST_ID -H 'Authorization: Bearer $TOKEN'" '冒烟测试文章'
+check "再删+彻底删除"     "curl -s -X DELETE $BASE/api/posts/$POST_ID -H 'Authorization: Bearer $TOKEN' >/dev/null; curl -s -X POST $BASE/api/posts/$POST_ID/force-delete -H 'Authorization: Bearer $TOKEN'" '已彻底删除'
+check "签名链接签发"      "SURL=\$(curl -s $BASE/api/posts/1/signed-export -H 'Authorization: Bearer $ATOKEN' | php -r 'echo json_decode(stream_get_contents(STDIN),true)[\"data\"][\"url\"];'); echo \$SURL | grep -c signature" '1'
+check "签名下载免认证"    "SURL=\$(curl -s $BASE/api/posts/1/signed-export -H 'Authorization: Bearer $ATOKEN' | php -r 'echo json_decode(stream_get_contents(STDIN),true)[\"data\"][\"url\"];'); curl -s -o /dev/null -w '%{http_code}' \"\$BASE\$SURL\"" '200'
+check "篡改签名 403"      "SURL=\$(curl -s $BASE/api/posts/1/signed-export -H 'Authorization: Bearer $ATOKEN' | php -r 'echo preg_replace(\"/signature=[a-f0-9]/\", \"signature=0\", json_decode(stream_get_contents(STDIN),true)[\"data\"][\"url\"]);'); curl -s \"\$BASE\$SURL\"" '"code":403'
+check "自定义规则 even 通过" "curl -s '$BASE/api/demo/even?number=8' -H 'Authorization: Bearer $TOKEN'" '"half":4'
+check "自定义规则 even 拦截" "curl -s '$BASE/api/demo/even?number=7' -H 'Authorization: Bearer $TOKEN'" '必须是偶数'
+check "FeatureTest 进程内" "php tests/feature.php" 'FEATURE OK'
+
 echo "── 10. 405/路径安全 ──"
 check "HEAD 方法可用"    "curl -s -o /dev/null -w '%{http_code}' -I $BASE/api/health"   '200'
 check "错误方法 405"     "curl -s -X PATCH $BASE/api/health"                            '"code":405'
 check "路径穿越被拒"     "curl -s --path-as-is -o /dev/null -w '%{http_code}' $BASE/../.env" '404'
 
 echo "── 11. CLI 事件链路 + 队列消费 ──"
-check "posts:publish 事件" "php bin/console posts:publish $POST_ID"                    '事件已派发'
+check "posts:publish 事件" "php bin/console posts:publish 1"                           '事件已派发'
 check "sitemap 任务入队" "php bin/console queue:work --max-jobs=10 >/dev/null 2>&1; grep -s 'sitemap 已生成' storage/logs/sitemap-$(date +%Y-%m-%d).log | tail -1" 'sitemap 已生成'
 check "评论通知消费"     "grep -s '评论通知已发送' storage/logs/mail-$(date +%Y-%m-%d).log | tail -1" '评论通知已发送'
 check "sitemap 产物存在" "php -r 'echo is_file(\"storage/app/sitemap.txt\") ? \"yes\" : \"no\";'" 'yes'

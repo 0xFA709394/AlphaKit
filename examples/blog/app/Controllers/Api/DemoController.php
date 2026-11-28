@@ -31,6 +31,15 @@ final class DemoController extends Controller
         return Response::text('AlphaBlog plain-text demo @ ' . date('Y-m-d H:i:s'));
     }
 
+    /** GET /api/demo/even?number=x —— 自定义验证规则 even(Validator::extend 注册) */
+    public function even(Request $request): Response
+    {
+        $data = $this->validate($request, [
+            'number' => 'required|integer|even',
+        ]);
+        return $this->ok(['number' => (int)$data['number'], 'half' => ((int)$data['number']) / 2]);
+    }
+
     /** POST /api/token/refresh —— JWT HS512 重签(多算法演示,需认证) */
     public function refresh(Request $request): Response
     {

@@ -20,9 +20,11 @@ use AlphaKit\Database\Connection;
  */
 class AuthManager
 {
-    /** @var array<string, mixed>|null 当前请求用户 */
-    protected ?array $user = null;
-
+    /**
+     * 注意:保持无状态 —— 不缓存当前用户。
+     * 容器单例在长驻进程(worker/测试/常驻运行时)中跨请求存活,
+     * 缓存会把上一位已认证用户泄漏给后续无令牌请求(认证绕过)。
+     */
     public function __construct(protected ?Connection $connection = null)
     {
     }
@@ -59,13 +61,9 @@ class AuthManager
         ], $secret, 'HS256', $ttl);
     }
 
-    /** 从请求解析用户(Bearer Token) */
+    /** 从请求解析用户(Bearer Token;无状态,每次按令牌解析) */
     public function user(Request $request): ?array
     {
-        if ($this->user !== null) {
-            return $this->user;
-        }
-
         $token = $request->bearerToken();
         if ($token === null) {
             return null;
@@ -80,12 +78,10 @@ class AuthManager
         $conn = $this->connection();
         $table = (string)config('auth.table', 'users');
         $idCol = $conn->wrap('id');
-        $this->user = $conn->selectOne(
+        return $conn->selectOne(
             "SELECT * FROM {$conn->wrap($table)} WHERE {$idCol} = ? LIMIT 1",
             [(int)($payload['sub'] ?? 0)]
         );
-
-        return $this->user;
     }
 
     /** 必须已认证,否则抛 401 */
@@ -98,10 +94,10 @@ class AuthManager
         return $user;
     }
 
-    /** 登出(无状态 JWT:仅清空当前实例) */
+    /** 登出:无状态 JWT,客户端丢弃令牌即可(保留方法以兼容既有调用) */
     public function logout(): void
     {
-        $this->user = null;
+        // 无需服务端动作
     }
 
     protected function connection(): Connection

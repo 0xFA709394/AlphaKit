@@ -1,6 +1,6 @@
 # AlphaBlog —— AlphaKit 全用法示例项目
 
-一个基于 AlphaKit 的完整博客系统,覆盖框架**每一个方面**的用法(63 项端到端冒烟)。
+一个基于 AlphaKit 的完整博客系统,覆盖框架**每一个方面**的用法(76 项端到端冒烟)。
 
 ## 运行
 
@@ -11,7 +11,7 @@ php bin/console migrate        # 建表(users/posts/comments)
 php bin/console db:seed        # 种子数据(作者 author@blog.dev / blog1234,3 篇文章 2 评论)
 php bin/console blog:stats     # 统计面板
 PHP_CLI_SERVER_WORKERS=4 php -S 127.0.0.1:8090 server.php   # 启动(多 worker 支持 relay 自调)
-bash tests/smoke.sh 8090       # 63 项端到端冒烟测试
+bash tests/smoke.sh 8090       # 76 项端到端冒烟测试
 ```
 
 ## 用法覆盖清单(41 项冒烟逐项验证)
@@ -71,6 +71,18 @@ bash tests/smoke.sh 8090       # 63 项端到端冒烟测试
 | 可选路由参数 | `GET /archive/{page?}`(带参/缺省双态) |
 | 301 永久重定向 | `GET /legacy-home` |
 | Session has/all | `/session-info` 键数量与登录态 |
+
+### 第三批补全(框架新功能,76 项冒烟)
+
+| 框架能力 | 示例位置 |
+|---------|---------|
+| **模型软删除** | `Post::$softDeletes` + 回收站 `GET /api/posts/trashed` / `restore` / `force-delete` |
+| **关联预载入 with()** | `Post::with('author')` 列表响应内嵌作者(声明式 `$eager`) |
+| **签名 URL** | `GET /posts/{id}/signed-export` 签发 → `export-file` 验签下载(免认证,篡改 403) |
+| **Validator::extend** | AppServiceProvider 注册 `even` 规则 → `GET /api/demo/even` |
+| **Str 工具类** | `SimpleSlugifier` 委托 `Str::slug`(CJK 回退保留) |
+| 调度互斥锁 | `withoutOverlapping()` 用于缓存预热任务 |
+| 迁移回滚加固 | `posts_soft_deletes` 的 ALTER/DROP 双方言 down() |
 
 ## 关键文件导览
 

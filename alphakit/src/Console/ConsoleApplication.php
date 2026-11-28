@@ -40,6 +40,7 @@ class ConsoleApplication
             Commands\DbSeedCommand::class,
             Commands\QueueWorkCommand::class,
             Commands\QueueFailedCommand::class,
+            Commands\QueueRetryCommand::class,
             Commands\ScheduleRunCommand::class,
             Commands\ScheduleListCommand::class,
             Commands\MakeCommand::class,

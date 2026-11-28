@@ -13,9 +13,23 @@ class Task
 
     protected string $taskName = '';
 
+    /** 是否启用互斥锁(上一实例未完成时跳过本次) */
+    protected bool $withoutOverlapping = false;
+
+    /** 互斥锁过期分钟数(实例崩溃后自动释放) */
+    protected int $overlapLockMinutes = 15;
+
     public function __construct(protected string $type, protected mixed $payload)
     {
         $this->cron = new CronExpression('* * * * *');
+    }
+
+    /** 互斥锁:上一实例未完成时跳过本次执行(cron 频率高于任务耗时时必备) */
+    public function withoutOverlapping(int $lockMinutes = 15): self
+    {
+        $this->withoutOverlapping = true;
+        $this->overlapLockMinutes = max(1, $lockMinutes);
+        return $this;
     }
 
     public function cron(string $expression): self
@@ -107,23 +121,67 @@ class Task
     /** 执行任务 */
     public function execute(): bool
     {
+        if ($this->withoutOverlapping && !$this->acquireLock()) {
+            logger('schedule')->info('上一实例未完成,跳过: ' . $this->label());
+            return true; // 跳过不算失败
+        }
+
         try {
-            if ($this->type === 'closure') {
-                ($this->payload)();
-            } else {
-                $php = PHP_BINARY;
-                $exit = null;
-                passthru(
-                    sprintf('%s %s %s 2>&1', escapeshellarg($php), escapeshellarg(base_path('bin/alphakit')), escapeshellcmd($this->payload)),
-                    $exit
-                );
-                return $exit === 0;
-            }
-            return true;
+            $ok = $this->runPayload();
+            return $ok;
         } catch (\Throwable $e) {
             logger('schedule')->error('调度任务失败: ' . $this->label(), ['error' => $e->getMessage()]);
             return false;
+        } finally {
+            if ($this->withoutOverlapping) {
+                $this->releaseLock();
+            }
         }
+    }
+
+    protected function runPayload(): bool
+    {
+        if ($this->type === 'closure') {
+            ($this->payload)();
+            return true;
+        }
+        // 兼容主框架 bin/alphakit 与示例项目 bin/console 两种入口
+        $console = is_file(base_path('bin/alphakit')) ? base_path('bin/alphakit') : base_path('bin/console');
+        $php = PHP_BINARY;
+        $exit = null;
+        passthru(
+            sprintf('%s %s %s 2>&1', escapeshellarg($php), escapeshellarg($console), escapeshellcmd($this->payload)),
+            $exit
+        );
+        return $exit === 0;
+    }
+
+    protected function lockKey(): string
+    {
+        return 'schedule:overlap:' . sha1($this->label());
+    }
+
+    /** 基于缓存计数的锁:increment==1 抢到;存在但超时(崩溃残留)强制接管 */
+    protected function acquireLock(): bool
+    {
+        $cache = cache_store();
+        if ($cache->has($this->lockKey())) {
+            $ts = (int)($cache->get($this->lockKey() . ':ts') ?? 0);
+            if (time() - $ts < $this->overlapLockMinutes * 60) {
+                return false;
+            }
+            $cache->delete($this->lockKey()); // 过期锁强制释放
+        }
+        $cache->set($this->lockKey(), 1, $this->overlapLockMinutes * 60 + 60);
+        $cache->set($this->lockKey() . ':ts', time(), $this->overlapLockMinutes * 60 + 60);
+        return true;
+    }
+
+    protected function releaseLock(): void
+    {
+        $cache = cache_store();
+        $cache->delete($this->lockKey());
+        $cache->delete($this->lockKey() . ':ts');
     }
 
     public function label(): string

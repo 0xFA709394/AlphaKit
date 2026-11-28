@@ -18,8 +18,22 @@ namespace AlphaKit\Validation;
  */
 class Validator
 {
+    /** @var array<string, array{0: callable, 1: string}> 自定义规则:名称 => [校验闭包(值通过返回 true), 消息模板] */
+    protected static array $customRules = [];
+
     /** @var array<string, array<string>> 字段 => 错误消息 */
     protected array $errors = [];
+
+    /**
+     * 注册自定义验证规则
+     *
+     * Validator::extend('even', fn ($v) => ((int)$v) % 2 === 0, ':attribute 必须是偶数');
+     * 消息模板中 :attribute 替换为字段名
+     */
+    public static function extend(string $name, callable $rule, string $message = ':attribute 校验失败'): void
+    {
+        self::$customRules[$name] = [$rule, $message];
+    }
 
     public function __construct(protected array $data, protected array $rules)
     {
@@ -88,6 +102,16 @@ class Validator
                     continue;
                 }
                 [$name, $parameter] = array_pad(explode(':', $rule, 2), 2, null);
+
+                // 自定义规则优先
+                if (isset(self::$customRules[$name])) {
+                    [$ruleFn, $message] = self::$customRules[$name];
+                    if (!$ruleFn($value)) {
+                        $this->addError($field, str_replace(':attribute', $field, $message));
+                    }
+                    continue;
+                }
+
                 $this->applyRule($field, $name, $parameter, $value);
             }
         }

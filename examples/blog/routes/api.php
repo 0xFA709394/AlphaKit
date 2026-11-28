@@ -26,6 +26,9 @@ return function (Router $router): void {
         $router->post('/demo/one-time-token', [DemoController::class, 'consumeToken']);
         $router->post('/demo/relay-post', [DemoController::class, 'relayPost']);
 
+        // 签名下载:签名即凭证,免认证供外部使用(export-file 校验签名)
+        $router->get('/posts/{id:\d+}/export-file', [PostController::class, 'export']);
+
         // 认证(无需登录)
         $router->post('/auth/register', [AuthController::class, 'register']);
         $router->post('/auth/login', [AuthController::class, 'login']);
@@ -36,7 +39,6 @@ return function (Router $router): void {
 
             // 具名精确路由(先于 resource,防 {id} 吞噬)
             $router->get('/posts/hot', [PostController::class, 'hot']);
-            $router->get('/posts/{id:\d+}/export', [PostController::class, 'export'])->name('api.post.export');
             $router->post('/posts/{id:\d+}/view', [PostController::class, 'view']);
             $router->post('/posts/{id:\d+}/comments', [PostController::class, 'comment']);
 
@@ -45,6 +47,14 @@ return function (Router $router): void {
             $router->post('/tags/bulk', [TagController::class, 'bulk']);
             $router->post('/tags/sync', [TagController::class, 'sync']);
             $router->post('/tags/warm', [TagController::class, 'warm']);
+
+            // 软删除回收站 + 签名链接签发(先于 resource)
+            $router->get('/posts/trashed', [PostController::class, 'trashed']);
+            $router->get('/posts/{id:\d+}/signed-export', [PostController::class, 'signedExport']);
+            $router->post('/posts/{id:\d+}/restore', [PostController::class, 'restore']);
+            $router->post('/posts/{id:\d+}/force-delete', [PostController::class, 'forceDelete']);
+            // 自定义验证规则(even,由 AppServiceProvider 注册)
+            $router->get('/demo/even', [DemoController::class, 'even']);
 
             // 限流参数演示:30 次 / 60 秒
             $router->post('/relay/health', [PostController::class, 'relay'])->middleware('throttle:30,60');
